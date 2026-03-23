@@ -159,7 +159,8 @@ function prep_chroot {
 }
 
 function chroot_run {
-  chroot /mnt bash --login -c "$1"
+  local cmd="set -ex -o pipefail; $1"
+  chroot /mnt bash --login -c "$cmd"
 }
 
 function configure_apt {
@@ -178,7 +179,8 @@ EOF
 function post_install_packages {
   configure_apt
   chroot_run "apt update"
-  chroot_run "apt install --yes console-setup locales popularity-contest"
+  chroot_run "apt install --yes console-setup locales popularity-contest sudo dbus"
+  chroot_run "systemctl enable dbus"
   chroot_run "export DEBIAN_FRONTEND=noninteractive; dpkg-reconfigure locales tzdata keyboard-configuration console-setup"
   chroot_run "apt install --yes dpkg-dev linux-headers-generic linux-headers-amd64 dkms zfs-dkms zfsutils-linux linux-image-generic"
   chroot_run "apt install --yes zfs-initramfs"
@@ -242,6 +244,7 @@ function configure_ssh {
     rm /tmp/openssh.key'
 
   echo "$INSTALL_SSH_KEY" > /mnt/root/.ssh/authorized_keys
+
   echo "command=\"/bin/zfsunlock\" $INSTALL_SSH_KEY" > /mnt/etc/dropbear/initramfs/authorized_keys
   echo "IP=$INSTALL_DROPBEAR_IP" >> /mnt/etc/initramfs-tools/initramfs.conf
   chroot_run "update-initramfs -u -k all"
@@ -335,7 +338,6 @@ configure_ssh
 install_grub
 replicate_efi_partitions
 fix_zpool_cache
-export_zpools
 configure_logrotate
 export_zpools
 echo 'done, pls reboot'
