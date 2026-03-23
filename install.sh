@@ -311,6 +311,14 @@ function configure_logrotate {
   done
 }
 
+function create_ansible_user {
+  chroot_run "groupadd -g 1000 ansible"
+  chroot_run "useradd -u 1000 -g 1000 -G sudo -m -s /bin/bash ansible"
+  mkdir -p /mnt/home/ansible/.ssh
+  echo "$INSTALL_SSH_KEY" > /mnt/home/ansible/.ssh/authorized_keys
+  chown -R 1000:1000 /mnt/home/ansible
+}
+
 check_vars
 setup_install_env
 partition
@@ -321,6 +329,7 @@ prep_chroot
 post_install_packages
 format_boot
 echo 'root:root' | chroot_run chpasswd
+create_ansible_user
 configure_zpool_import_service
 configure_ssh
 install_grub
@@ -328,4 +337,5 @@ replicate_efi_partitions
 fix_zpool_cache
 export_zpools
 configure_logrotate
+export_zpools
 echo 'done, pls reboot'
