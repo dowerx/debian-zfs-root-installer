@@ -114,13 +114,18 @@ function format {
   zfs create                     rpool/home
   zfs create -o mountpoint=/root rpool/home/root
   chmod 700 /mnt/root
+
   zfs create -o canmount=off     rpool/var
   zfs create -o canmount=off     rpool/var/lib
+  zfs create                     rpool/var/lib/nfs
   zfs create                     rpool/var/log
   zfs create                     rpool/var/spool
+  zfs create                     rpool/var/cache
 
-  zfs create -o com.sun:auto-snapshot=false rpool/var/cache
-  zfs create -o com.sun:auto-snapshot=false rpool/var/lib/nfs
+  zfs create -o canmount=off     rpool/etc
+
+  zfs create -o canmount=off     rpool/usr
+  zfs create                     rpool/usr/local
 }
 
 function install_base {
