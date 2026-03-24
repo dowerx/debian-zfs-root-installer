@@ -5,6 +5,7 @@ set -x
 
 source config.sh
 
+# check if all required variables are set
 function check_vars {
   local missing=0
 
@@ -35,6 +36,8 @@ function check_vars {
   fi
 }
 
+# install packages required for the install
+# prepare ssh & swap
 function setup_install_env {
   # install packages
   sed -i 's/main/main contrib/g' /etc/apt/sources.list
@@ -45,7 +48,7 @@ function setup_install_env {
     linux-headers-amd64 \
     dkms zfs-dkms zfsutils-linux \
     debootstrap gdisk \
-    curl
+    curl dosfstools
 
   # make sure ssh is running
   systemctl restart ssh
@@ -54,8 +57,10 @@ function setup_install_env {
   swapoff --all
 }
 
+# partition disks
 function partition {
   for disk in "${INSTALL_DISKS[@]}"; do
+    # wipe all partitions on the disk
     wipefs -fa       "$disk"
     blkdiscard -f    "$disk"
     sgdisk --zap-all "$disk"
@@ -64,10 +69,12 @@ function partition {
     sgdisk -a1 -n1:24K:+1000K -t1:EF02 "$disk"
     # uefi boot
     sgdisk     -n2:1M:+512M   -t2:EF00 "$disk"
-    # bpool 
+    # bpool
     sgdisk     -n3:0:+1G      -t3:BF01 "$disk"
+    # rpool
     sgdisk     -n4:0:0        -t4:BF00 "$disk"
 
+    # wait for partitions to appear
     udevadm settle
     until ls ${disk}-part{1,2,3,4}; do
       sleep 1
@@ -75,6 +82,7 @@ function partition {
   done
 }
 
+# format the disks, create datasets
 function format {
   # boot pool
   zpool create \
@@ -89,7 +97,6 @@ function format {
     -O relatime=on \
     -O canmount=off -O mountpoint=/boot -R /mnt \
     bpool $INSTALL_ZFS_VDEV_TYPE "${INSTALL_DISKS[@]/%/-part3}"
-
 
   # root pool
   echo "$INSTALL_PASSPHRASE" | zpool create \
@@ -128,6 +135,7 @@ function format {
   zfs create                     rpool/usr/local
 }
 
+# install the base debian system
 function install_base {
   mkdir /mnt/run
   mount -t tmpfs tmpfs /mnt/run
@@ -139,6 +147,7 @@ function install_base {
   cp /etc/zfs/zpool.cache /mnt/etc/zfs/
 }
 
+# configure basic networking for the new system
 function network {
   hostname "$INSTALL_HOSTNAME"
   hostname > /mnt/etc/hostname
@@ -151,23 +160,27 @@ ff02::1         ip6-allnodes
 ff02::2         ip6-allrouters
 EOF
 
+  # dhcp on the desired interface
   cat >"/mnt/etc/network/interfaces.d/$INSTALL_INTERFACE" <<EOF
 auto $INSTALL_INTERFACE
 iface $INSTALL_INTERFACE inet dhcp
 EOF
 }
 
+# mount required volumes for the new system
 function prep_chroot {
   mount --make-private --rbind /dev  /mnt/dev
   mount --make-private --rbind /proc /mnt/proc
   mount --make-private --rbind /sys  /mnt/sys
 }
 
+# run a command in the new system
 function chroot_run {
   local cmd="set -ex -o pipefail; $1"
   chroot /mnt bash --login -c "$cmd"
 }
 
+# configure apt repositories to be used in the new system
 function configure_apt {
   cat >/mnt/etc/apt/sources.list <<EOF
 deb http://deb.debian.org/debian trixie main contrib non-free-firmware
@@ -181,6 +194,7 @@ deb-src http://deb.debian.org/debian trixie-updates main contrib non-free-firmwa
 EOF
 }
 
+# install additional packages for the new system
 function post_install_packages {
   configure_apt
   chroot_run "apt update"
@@ -193,9 +207,8 @@ function post_install_packages {
   chroot_run "apt install systemd-timesyncd"
 }
 
+# format the boot partition which will hold grub
 function format_boot {
-  apt install dosfstools
-
   mkdosfs -F 32 -s 1 -n EFI "${INSTALL_DISKS[0]}-part2"
   local diskuuid="/dev/disk/by-uuid/$(blkid -s UUID -o value ${INSTALL_DISKS[0]}-part2)"
   echo "$diskuuid /boot/efi vfat defaults 0 0" >> /mnt/etc/fstab
@@ -210,7 +223,9 @@ function format_boot {
   chroot_run "apt install --yes grub-efi-amd64 shim-signed"
 }
 
+# this service mounts bool (/boot) after each startup
 function configure_zpool_import_service {
+  # "-d ${disk}-part3"
   local import_disks="${INSTALL_DISKS[@]/#/-d }"
   import_disks="${import_disks[@]/%/-part3}"
 
@@ -235,10 +250,12 @@ EOF
   chroot_run "systemctl enable zfs-import-bpool.service"
 }
 
+# configure ssh for the root user and initramfs zpool unlock
 function configure_ssh {
-  chroot_run "apt install --yes  --no-install-recommends dropbear-initramfs openssh-server"
   mkdir -p /mnt/etc/dropbear/initramfs
   chroot_run '
+    apt install --yes  --no-install-recommends dropbear-initramfs openssh-server
+
     for type in ecdsa ed25519 rsa ; do
       cp /etc/ssh/ssh_host_${type}_key /tmp/openssh.key
       ssh-keygen -p -N "" -m PEM -f /tmp/openssh.key
@@ -249,12 +266,12 @@ function configure_ssh {
     rm /tmp/openssh.key'
 
   echo "$INSTALL_SSH_KEY" > /mnt/root/.ssh/authorized_keys
-
   echo "command=\"/bin/zfsunlock\" $INSTALL_SSH_KEY" > /mnt/etc/dropbear/initramfs/authorized_keys
   echo "IP=$INSTALL_DROPBEAR_IP" >> /mnt/etc/initramfs-tools/initramfs.conf
   chroot_run "update-initramfs -u -k all"
 }
 
+# install the bootloader
 function install_grub {
   chroot_run "grub-probe /boot"
   chroot_run "update-initramfs -c -k all"
@@ -262,9 +279,10 @@ function install_grub {
     /mnt/etc/default/grub
   chroot_run "update-grub"
   chroot_run "grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-     --bootloader-id=debian --recheck --no-floppy"
+    --bootloader-id=debian --recheck --no-floppy"
 }
 
+# recreate and fix the paths in the zpool cache
 function fix_zpool_cache {
   chroot_run '
     mkdir -p /etc/zfs/zfs-list.cache
@@ -295,22 +313,30 @@ function fix_zpool_cache {
 }
 
 function export_zpools {
+  # this might fail if the mounts are busy,
+  # disable panic on errors
   set +e
   mount | grep -v zfs | tac | awk '/\/mnt/ {print $3}' | \
     xargs -i{} umount -lf {}
   zpool export -a
+  set -e
 }
 
+# copy the boot partition to all system disks
 function replicate_efi_partitions {
   local src="${INSTALL_DISKS[0]}-part2"
   for i in "${!INSTALL_DISKS[@]}"; do
+    # skip the initial disk
     if [[ $i -eq 0 ]]; then continue; fi
+
     local dest="${INSTALL_DISKS[$i]}-part2"
     echo "Copying EFI: $src -> $dest"
     dd if="$src" of="$dest" bs=4M status=progress
   done
 }
 
+# disable compression of logs
+# zfs will take care of the compression
 function configure_logrotate {
   for file in /mnt/etc/logrotate.d/* ; do
     if grep -Eq "(^|[^#y])compress" "$file" ; then
@@ -319,12 +345,21 @@ function configure_logrotate {
   done
 }
 
+# ansible user used for further configuration
 function create_ansible_user {
+  # create user
   chroot_run "groupadd -g 1000 ansible"
   chroot_run "useradd -u 1000 -g 1000 -G sudo -m -s /bin/bash ansible"
+
+  # configure authorized_keys
   mkdir -p /mnt/home/ansible/.ssh
   echo "$INSTALL_SSH_KEY" > /mnt/home/ansible/.ssh/authorized_keys
   chown -R 1000:1000 /mnt/home/ansible
+
+  # allow users to run ssh without a password
+  echo "%sudo ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/passwordless
+  chown 0:0 /etc/sudoers.d/passwordless
+  chmod 0444 /etc/sudoers.d/passwordless
 }
 
 check_vars
